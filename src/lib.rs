@@ -32,6 +32,14 @@
 //!     fn apply(&self, component: &mut Speed, power: f32) {
 //!         component.0 = self.0.apply_scaled(component.0, power);
 //!     }
+//!
+//!     fn map_modifiers(
+//!         &self,
+//!         component: &Speed,
+//!         mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+//!     ) -> Self {
+//!         Self(f(self.0, component.0))
+//!     }
 //! }
 //!
 //! // Register in your plugin
@@ -65,8 +73,10 @@ pub mod prelude {
     pub use bevy_enum_event::EnumEvent;
 
     pub use crate::{
-        ApplyStatusEffect, MutableComponent, StatusEffectApplication, StatusEffectApplicator,
-        StatusEffectPlugin, ValueModifier, scaling, status_effect_observer,
+        AppliedSet, AppliedSets, ApplySourcedStatusEffect, ApplyStatusEffect, MutableComponent,
+        RemoveSourcedStatusEffect, SetSource, SourcedStatusEffectPlugin, StatusEffectApplication,
+        StatusEffectApplicator, StatusEffectPlugin, Unset, ValueModifier, scaling,
+        status_effect_observer,
         timed::{
             DurationModifier, DurationModifierPlugin, ReleaseCondition, StatusHold, StatusReleased,
             TimedStatus, TimedStatusPlugin, TimerStatusEffect, release_hold, tick_timed_status,
@@ -98,12 +108,13 @@ pub mod scaling {
     pub const CUBE: f32 = 3.0;
 }
 
-/// Modifier for numeric values, supporting both flat and percentage-based changes.
+/// Modifier for numeric values: flat, percentage-based, or an absolute target.
 ///
 /// Unlike percentage-as-decimal systems, this uses percentage points directly:
 /// - `Val(10.0)` adds 10 to the value
 /// - `Percent(50.0)` means +50% = 1.5x multiplier
 /// - `Percent(-10.0)` means -10% = 0.9x multiplier
+/// - `Set(5.0)` sets the value to 5, whatever it was
 ///
 /// # Scaling
 ///
@@ -134,6 +145,11 @@ pub enum ValueModifier {
     Val(f32),
     /// Percentage change in points (e.g., 50 = +50% = 1.5x, -10 = -10% = 0.9x)
     Percent(f32),
+    /// Absolute target value in the unit of `Val` (e.g., `Set(5.0)` makes the value 5).
+    ///
+    /// Power scaling does not apply. Applied through [`ApplySourcedStatusEffect`], the change it
+    /// makes is recorded so [`RemoveSourcedStatusEffect`] can revert it.
+    Set(f32),
 }
 
 impl ValueModifier {
@@ -154,6 +170,13 @@ impl ValueModifier {
         Self::Percent(percent)
     }
 
+    /// Creates a modifier that sets the value to `value`.
+    #[inline]
+    #[must_use]
+    pub const fn set(value: f32) -> Self {
+        Self::Set(value)
+    }
+
     /// Apply modifier to a value with linear scaling (no diminishing returns).
     ///
     /// Equivalent to `apply_scaled(current, 1.0)`.
@@ -162,6 +185,7 @@ impl ValueModifier {
         match self {
             Self::Val(v) => current + v,
             Self::Percent(p) => current * (1.0 + p / 100.0),
+            Self::Set(v) => *v,
         }
     }
 
@@ -180,6 +204,7 @@ impl ValueModifier {
     /// - **Val (addition)**: `(current^(1/p) + val^(1/p))^p`
     /// - **Val (subtraction)**: `(current^(1/p) - val^(1/p))^p` (clamped to 0)
     /// - **Percent**: `current * multiplier^p` where `multiplier = 1 + percent/100`
+    /// - **Set**: the set value, regardless of `current` and `power`
     ///
     /// # Examples
     ///
@@ -194,39 +219,42 @@ impl ValueModifier {
     /// and are treated as positive, with the sign restored at the end.
     #[must_use]
     pub fn apply_scaled(&self, current: f32, power: f32) -> f32 {
+        let grows = |magnitude: f32| -> f32 {
+            match *self {
+                Self::Val(v) => {
+                    let inv_p = 1.0 / power;
+                    let current_term = magnitude.powf(inv_p);
+                    let val_term = v.abs().powf(inv_p);
+                    if v >= 0.0 {
+                        // Adding: (current^(1/p) + val^(1/p))^p
+                        (current_term + val_term).powf(power)
+                    } else {
+                        // Subtracting: (current^(1/p) - val^(1/p))^p, clamped to 0
+                        (current_term - val_term).max(0.0).powf(power)
+                    }
+                }
+                Self::Percent(p) => {
+                    // Convert percentage points to multiplier: 50 -> 1.5, -10 -> 0.9
+                    let multiplier = (1.0 + p / 100.0).max(0.0);
+                    magnitude * multiplier.powf(power)
+                }
+                Self::Set(v) => v,
+            }
+        };
+
+        if self.is_set() {
+            return grows(current);
+        }
         // Game stats should be positive; warn and handle gracefully if not
-        let (abs_current, sign) = if current < 0.0 {
+        if current < 0.0 {
             warn!(
                 "Negative current value {} in apply_scaled; game stats should be positive",
                 current
             );
-            (current.abs(), -1.0)
+            -grows(current.abs())
         } else {
-            (current, 1.0)
-        };
-
-        let result = match self {
-            Self::Val(v) => {
-                let inv_p = 1.0 / power;
-                let current_term = abs_current.powf(inv_p);
-                let val_term = v.abs().powf(inv_p);
-
-                if *v >= 0.0 {
-                    // Adding: (current^(1/p) + val^(1/p))^p
-                    (current_term + val_term).powf(power)
-                } else {
-                    // Subtracting: (current^(1/p) - val^(1/p))^p, clamped to 0
-                    (current_term - val_term).max(0.0).powf(power)
-                }
-            }
-            Self::Percent(p) => {
-                // Convert percentage points to multiplier: 50 -> 1.5, -10 -> 0.9
-                let multiplier = (1.0 + p / 100.0).max(0.0);
-                abs_current * multiplier.powf(power)
-            }
-        };
-
-        result * sign
+            grows(current)
+        }
     }
 
     /// Returns the flat value if this is a Val modifier, otherwise 0.
@@ -235,7 +263,7 @@ impl ValueModifier {
     pub fn flat_value(&self) -> f32 {
         match self {
             Self::Val(v) => *v,
-            Self::Percent(_) => 0.0,
+            Self::Percent(_) | Self::Set(_) => 0.0,
         }
     }
 
@@ -244,7 +272,7 @@ impl ValueModifier {
     #[must_use]
     pub fn percent_value(&self) -> f32 {
         match self {
-            Self::Val(_) => 0.0,
+            Self::Val(_) | Self::Set(_) => 0.0,
             Self::Percent(p) => *p,
         }
     }
@@ -263,38 +291,51 @@ impl ValueModifier {
         matches!(self, Self::Percent(_))
     }
 
+    /// Returns true if this is a set modifier.
+    #[inline]
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        matches!(self, Self::Set(_))
+    }
+
     /// Returns a new modifier with the value scaled by the given factor.
+    ///
+    /// A `Set` target does not scale with repetition and passes through unchanged.
     #[inline]
     #[must_use]
     pub fn scaled_by(&self, factor: f32) -> Self {
         match self {
             Self::Val(v) => Self::Val(v * factor),
             Self::Percent(p) => Self::Percent(p * factor),
+            Self::Set(_) => *self,
         }
     }
 
-    /// Returns a new modifier with only a flat value scaled by `factor`.
+    /// Returns a new modifier with a value carrying a unit scaled by `factor`.
     ///
-    /// A percentage is unit-free and passes through unchanged, unlike
+    /// `Val` and `Set` convert; a percentage is unit-free and passes through unchanged, unlike
     /// [`scaled_by`](Self::scaled_by).
     #[inline]
     #[must_use]
     pub fn scaled_flat(&self, factor: f32) -> Self {
         match self {
             Self::Val(v) => Self::Val(v * factor),
+            Self::Set(v) => Self::Set(v * factor),
             Self::Percent(_) => *self,
         }
     }
 
     /// Signed additive change at `power`.
     ///
-    /// `Val(v)` is `v * power`; `Percent(p)` is `p` percent of `base` times `power`.
+    /// `Val(v)` is `v * power`; `Percent(p)` is `p` percent of `base` times `power`; `Set(v)` is
+    /// `v - base`, ignoring `power`.
     #[inline]
     #[must_use]
     pub fn delta(&self, base: f32, power: f32) -> f32 {
         match self {
             Self::Val(v) => v * power,
             Self::Percent(p) => base * (p / 100.0) * power,
+            Self::Set(v) => v - base,
         }
     }
 
@@ -422,6 +463,14 @@ impl<C: MutableComponent> StatusEffectApplication<C> {
 ///     fn apply(&self, component: &mut Speed, power: f32) {
 ///         component.0 = self.0.apply_scaled(component.0, power);
 ///     }
+///
+///     fn map_modifiers(
+///         &self,
+///         component: &Speed,
+///         mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+///     ) -> Self {
+///         Self(f(self.0, component.0))
+///     }
 /// }
 ///
 /// // Test the implementation
@@ -436,6 +485,17 @@ pub trait StatusEffectApplicator<C: MutableComponent>: Event + Clone {
 
     /// Apply the effect to the component with the given power scaling.
     fn apply(&self, component: &mut C, power: f32);
+
+    /// This effect with each of its modifiers replaced by `f(modifier, current)`.
+    ///
+    /// `current` is the value in `component` that the modifier acts on, in the modifier's own
+    /// units. Visit the modifiers in a fixed order: it is how a recorded `Set` finds its slot.
+    #[must_use]
+    fn map_modifiers(
+        &self,
+        component: &C,
+        f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self;
 }
 
 /// Generic event wrapper for applying status effects to entities.
@@ -516,6 +576,14 @@ fn apply_status_effect_observer<C, E>(
 ///     fn apply(&self, component: &mut Speed, power: f32) {
 ///         component.0 = self.0.apply_scaled(component.0, power);
 ///     }
+///
+///     fn map_modifiers(
+///         &self,
+///         component: &Speed,
+///         mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+///     ) -> Self {
+///         Self(f(self.0, component.0))
+///     }
 /// }
 ///
 /// fn plugin(app: &mut App) {
@@ -586,6 +654,258 @@ where
     }
 }
 
+/// A key naming what applied an effect, so its `Set` changes can be found again on removal.
+///
+/// One source keys one effect: a host with several effects per source makes the effect part of
+/// the key (an item id plus the effect's index, say).
+pub trait SetSource: Clone + PartialEq + Reflectable + FromReflect {}
+impl<K: Clone + PartialEq + Reflectable + FromReflect> SetSource for K {}
+
+/// The changes one application of a sourced effect made through its `Set` modifiers.
+#[derive(Reflect, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppliedSet<K> {
+    /// What applied the effect.
+    pub source: K,
+    /// `Set` target minus the value it replaced, one per `Set` modifier in visiting order.
+    pub deltas: Vec<f32>,
+}
+
+/// The `Set` changes sourced effects made to this entity, newest last.
+///
+/// [`ApplySourcedStatusEffect`] pushes one entry per application that holds a `Set`;
+/// [`RemoveSourcedStatusEffect`] takes the newest entry of its source, so repeated applications
+/// of one source unwind last-in, first-out.
+#[derive(Component, Reflect, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[reflect(Component, Default)]
+pub struct AppliedSets<K: SetSource> {
+    entries: Vec<AppliedSet<K>>,
+}
+
+impl<K: SetSource> Default for AppliedSets<K> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<K: SetSource> AppliedSets<K> {
+    /// Records the deltas of one application of `source`.
+    pub fn push(&mut self, source: K, deltas: Vec<f32>) {
+        self.entries.push(AppliedSet { source, deltas });
+    }
+
+    /// Removes and returns the newest deltas recorded for `source`.
+    pub fn pop(&mut self, source: &K) -> Option<Vec<f32>> {
+        let index = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.source == *source)?;
+        Some(self.entries.remove(index).deltas)
+    }
+
+    /// Every recorded application, oldest first.
+    #[must_use]
+    pub fn entries(&self) -> &[AppliedSet<K>] {
+        &self.entries
+    }
+
+    /// True when nothing is recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// What removing a sourced effect does to the values its `Set` modifiers changed.
+#[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[reflect(Debug, PartialEq, Default)]
+pub enum Unset {
+    /// Subtract the recorded change, so changes made since the `Set` survive.
+    #[default]
+    Revert,
+    /// Forget the recorded change and leave the value as it is.
+    Drop,
+}
+
+/// Applies `effect` to `entity` like [`ApplyStatusEffect`] and records the changes its `Set`
+/// modifiers make under `source` in the entity's [`AppliedSets<K>`].
+///
+/// Registered by [`SourcedStatusEffectPlugin`].
+#[derive(EntityEvent, Reflect, Clone)]
+#[reflect(Event)]
+pub struct ApplySourcedStatusEffect<E: Event + Clone, K: SetSource> {
+    /// The effect to apply.
+    pub effect: E,
+    /// The target entity.
+    pub entity: Entity,
+    /// What applies the effect.
+    pub source: K,
+}
+
+/// Takes back one application of `effect` from `source`.
+///
+/// `Val` and `Percent` modifiers are applied negated (`scaled_by(-1.0)`). `Set` modifiers take the
+/// newest record of `source` and, with [`Unset::Revert`], subtract it linearly; with
+/// [`Unset::Drop`] the record is discarded and the value stays.
+#[derive(EntityEvent, Reflect, Clone)]
+#[reflect(Event)]
+pub struct RemoveSourcedStatusEffect<E: Event + Clone, K: SetSource> {
+    /// The effect as it was applied.
+    pub effect: E,
+    /// The target entity.
+    pub entity: Entity,
+    /// What applied the effect.
+    pub source: K,
+    /// What happens to the values the effect's `Set` modifiers changed.
+    pub unset: Unset,
+}
+
+/// The change each `Set` modifier of `effect` would make to `component`, in visiting order.
+fn set_deltas<C, E>(effect: &E, component: &C) -> Vec<f32>
+where
+    C: MutableComponent,
+    E: StatusEffectApplicator<C>,
+{
+    let mut deltas = Vec::new();
+    let _ = effect.map_modifiers(component, |modifier, current| {
+        if let ValueModifier::Set(target) = modifier {
+            deltas.push(target - current);
+        }
+        modifier
+    });
+    deltas
+}
+
+fn apply_sourced_status_effect_observer<C, E, K>(
+    on: On<ApplySourcedStatusEffect<E, K>>,
+    config: Res<StatusEffectApplication<C>>,
+    mut q: Query<&mut C>,
+    mut commands: Commands,
+) where
+    C: MutableComponent + Default,
+    E: StatusEffectApplicator<C>,
+    K: SetSource,
+{
+    let entity = on.entity;
+    let Ok(mut component) = q.get_mut(entity) else {
+        // Spawned but missing the component: insert its default and re-trigger
+        if let Ok(mut entity_commands) = commands.get_spawned_entity(entity) {
+            entity_commands.insert(C::default());
+            commands.trigger(on.event().clone());
+        }
+        return;
+    };
+    let deltas = set_deltas(&on.effect, &*component);
+    on.effect.apply(&mut component, config.power);
+    if deltas.is_empty() {
+        return;
+    }
+    // Queued, so applications and removals issued together update the record in order
+    let source = on.source.clone();
+    commands
+        .entity(entity)
+        .entry::<AppliedSets<K>>()
+        .or_default()
+        .and_modify(move |mut record| record.push(source, deltas));
+}
+
+fn remove_sourced_status_effect_observer<C, E, K>(
+    on: On<RemoveSourcedStatusEffect<E, K>>,
+    config: Res<StatusEffectApplication<C>>,
+    mut q: Query<&mut C>,
+    mut commands: Commands,
+) where
+    C: MutableComponent,
+    E: StatusEffectApplicator<C>,
+    K: SetSource,
+{
+    let entity = on.entity;
+    let Ok(mut component) = q.get_mut(entity) else {
+        return;
+    };
+
+    let mut holds_set = false;
+    let reversed = on.effect.map_modifiers(&component, |modifier, _| {
+        if modifier.is_set() {
+            holds_set = true;
+            ValueModifier::Val(0.0)
+        } else {
+            modifier.scaled_by(-1.0)
+        }
+    });
+    reversed.apply(&mut component, config.power);
+    if !holds_set {
+        return;
+    }
+
+    // Queued behind any record update still pending for this entity
+    let effect = on.effect.clone();
+    let source = on.source.clone();
+    let unset = on.unset;
+    commands
+        .entity(entity)
+        .queue(move |mut entity: EntityWorldMut| {
+            let deltas = entity
+                .get_mut::<AppliedSets<K>>()
+                .and_then(|mut record| record.pop(&source));
+            if unset == Unset::Drop {
+                return;
+            }
+            let Some(deltas) = deltas else {
+                warn!("No recorded Set change to revert on {}", entity.id());
+                return;
+            };
+            let Some(mut component) = entity.get_mut::<C>() else {
+                return;
+            };
+            let mut recorded = deltas.into_iter();
+            let reverted = effect.map_modifiers(&component, |modifier, _| {
+                if modifier.is_set() {
+                    ValueModifier::Val(-recorded.next().unwrap_or(0.0))
+                } else {
+                    ValueModifier::Val(0.0)
+                }
+            });
+            reverted.apply(&mut component, scaling::LINEAR);
+        });
+}
+
+/// Registers [`ApplySourcedStatusEffect<E, K>`] and [`RemoveSourcedStatusEffect<E, K>`] for
+/// component `C`, recording `Set` changes in [`AppliedSets<K>`].
+///
+/// Uses the power of the [`StatusEffectApplication<C>`] that [`StatusEffectPlugin`] configures,
+/// linear when there is none.
+pub struct SourcedStatusEffectPlugin<C, E, K>(PhantomData<(C, E, K)>);
+
+impl<C, E, K> Default for SourcedStatusEffectPlugin<C, E, K> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<C, E, K> Plugin for SourcedStatusEffectPlugin<C, E, K>
+where
+    C: MutableComponent + Default + TypePath,
+    E: StatusEffectApplicator<C> + Reflectable + FromReflect,
+    K: SetSource,
+{
+    fn build(&self, app: &mut App) {
+        app.register_type::<AppliedSets<K>>();
+        app.register_type::<Unset>();
+        app.register_type::<ApplySourcedStatusEffect<E, K>>();
+        app.register_type::<RemoveSourcedStatusEffect<E, K>>();
+        if !app
+            .world()
+            .contains_resource::<StatusEffectApplication<C>>()
+        {
+            app.insert_resource(StatusEffectApplication::<C>::default());
+        }
+        app.add_observer(apply_sourced_status_effect_observer::<C, E, K>);
+        app.add_observer(remove_sourced_status_effect_observer::<C, E, K>);
+    }
+}
+
 /// Marker component used to organize status effect observers in the entity hierarchy.
 ///
 /// When using [`status_effect_observer!`], observers are attached to entities
@@ -616,6 +936,14 @@ pub struct StatusEffectObserverMarker;
 ///     fn modifier(&self) -> ValueModifier { self.0 }
 ///     fn apply(&self, component: &mut Speed, power: f32) {
 ///         component.0 = self.0.apply_scaled(component.0, power);
+///     }
+///
+///     fn map_modifiers(
+///         &self,
+///         component: &Speed,
+///         mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+///     ) -> Self {
+///         Self(f(self.0, component.0))
 ///     }
 /// }
 ///
@@ -986,6 +1314,14 @@ mod tests {
         fn apply(&self, component: &mut TestSpeed, power: f32) {
             component.value = self.0.apply_scaled(component.value, power);
         }
+
+        fn map_modifiers(
+            &self,
+            component: &TestSpeed,
+            mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+        ) -> Self {
+            Self(f(self.0, component.value))
+        }
     }
 
     #[test]
@@ -1229,6 +1565,14 @@ mod tests {
             fn apply(&self, component: &mut TestArmor, power: f32) {
                 component.value = self.0.apply_scaled(component.value, power);
             }
+
+            fn map_modifiers(
+                &self,
+                component: &TestArmor,
+                mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+            ) -> Self {
+                Self(f(self.0, component.value))
+            }
         }
 
         let mut app = App::new();
@@ -1283,6 +1627,14 @@ mod tests {
             let ratio = component.current / component.max;
             component.max = self.0.apply_scaled(component.max, power);
             component.current = component.max * ratio;
+        }
+
+        fn map_modifiers(
+            &self,
+            component: &TestHealth,
+            mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+        ) -> Self {
+            Self(f(self.0, component.max))
         }
     }
 
@@ -1782,5 +2134,275 @@ mod tests {
         // entity1 should be affected, entity2 should not
         assert!((app.world().get::<TestSpeed>(entity1).unwrap().value - 150.0).abs() < 0.001);
         assert!((app.world().get::<TestSpeed>(entity2).unwrap().value - 200.0).abs() < 0.001);
+    }
+
+    // ============================================================================
+    // Set and Sourced Effects
+    // ============================================================================
+
+    #[test]
+    fn value_modifier_set_ignores_current_and_power() {
+        let set = ValueModifier::set(5.0);
+        assert!(set.is_set());
+        assert_eq!(set.apply(40.0), 5.0);
+        assert_eq!(set.apply_scaled(40.0, 0.5), 5.0);
+        assert_eq!(set.apply_scaled(-40.0, 2.0), 5.0);
+        assert_eq!(set.apply_additive(40.0, 3.0), 5.0);
+        assert_eq!(set.delta(40.0, 3.0), -35.0);
+        assert_eq!(set.flat_value(), 0.0);
+        assert_eq!(set.percent_value(), 0.0);
+    }
+
+    #[test]
+    fn value_modifier_set_keeps_target_under_repetition_but_converts_units() {
+        let set = ValueModifier::Set(2.0);
+        assert_eq!(set.scaled_by(-1.0), set);
+        assert_eq!(set.scaled_flat(3.0), ValueModifier::Set(6.0));
+    }
+
+    #[test]
+    fn applied_sets_pop_newest_of_source() {
+        let mut record = AppliedSets::<u32>::default();
+        record.push(1, vec![10.0]);
+        record.push(2, vec![20.0]);
+        record.push(1, vec![30.0]);
+        assert_eq!(record.pop(&1), Some(vec![30.0]));
+        assert_eq!(record.pop(&1), Some(vec![10.0]));
+        assert_eq!(record.pop(&1), None);
+        assert_eq!(record.entries().len(), 1);
+    }
+
+    /// Effect acting on two fields of one component.
+    #[derive(Component, Reflect, Default)]
+    struct TestPair {
+        first: f32,
+        second: f32,
+    }
+
+    #[derive(Event, Reflect, Clone, Copy)]
+    struct TestPairEffect {
+        first: ValueModifier,
+        second: ValueModifier,
+    }
+
+    impl StatusEffectApplicator<TestPair> for TestPairEffect {
+        fn modifier(&self) -> ValueModifier {
+            self.first
+        }
+
+        fn apply(&self, component: &mut TestPair, power: f32) {
+            component.first = self.first.apply_scaled(component.first, power);
+            component.second = self.second.apply_scaled(component.second, power);
+        }
+
+        fn map_modifiers(
+            &self,
+            component: &TestPair,
+            mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+        ) -> Self {
+            Self {
+                first: f(self.first, component.first),
+                second: f(self.second, component.second),
+            }
+        }
+    }
+
+    fn sourced_app(power: StatusEffectApplication<TestSpeed>) -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(StatusEffectPlugin::<TestSpeed, TestSpeedEffect>::new(power));
+        app.add_plugins(SourcedStatusEffectPlugin::<TestSpeed, TestSpeedEffect, u32>::default());
+        app.add_plugins(SourcedStatusEffectPlugin::<TestPair, TestPairEffect, u32>::default());
+        app
+    }
+
+    fn apply_sourced(app: &mut App, entity: Entity, effect: TestSpeedEffect, source: u32) {
+        app.world_mut().trigger(ApplySourcedStatusEffect {
+            effect,
+            entity,
+            source,
+        });
+        app.world_mut().flush();
+    }
+
+    fn remove_sourced(
+        app: &mut App,
+        entity: Entity,
+        effect: TestSpeedEffect,
+        source: u32,
+        unset: Unset,
+    ) {
+        app.world_mut().trigger(RemoveSourcedStatusEffect {
+            effect,
+            entity,
+            source,
+            unset,
+        });
+        app.world_mut().flush();
+    }
+
+    fn speed(app: &App, entity: Entity) -> f32 {
+        app.world().get::<TestSpeed>(entity).unwrap().value
+    }
+
+    #[test]
+    fn sourced_set_reverts_and_keeps_changes_made_in_between() {
+        let mut app = sourced_app(StatusEffectApplication::linear());
+        let entity = app.world_mut().spawn(TestSpeed::new(10.0)).id();
+        let set = TestSpeedEffect(ValueModifier::Set(4.0));
+
+        apply_sourced(&mut app, entity, set, 7);
+        assert_eq!(speed(&app, entity), 4.0);
+
+        app.world_mut().trigger(ApplyStatusEffect {
+            effect: TestSpeedEffect(ValueModifier::Val(3.0)),
+            entity,
+        });
+        remove_sourced(&mut app, entity, set, 7, Unset::Revert);
+
+        assert_eq!(speed(&app, entity), 13.0);
+        let record = app.world().get::<AppliedSets<u32>>(entity).unwrap();
+        assert!(record.is_empty());
+    }
+
+    #[test]
+    fn sourced_set_drop_keeps_value_and_forgets_record() {
+        let mut app = sourced_app(StatusEffectApplication::linear());
+        let entity = app.world_mut().spawn(TestSpeed::new(10.0)).id();
+        let set = TestSpeedEffect(ValueModifier::Set(4.0));
+
+        apply_sourced(&mut app, entity, set, 7);
+        remove_sourced(&mut app, entity, set, 7, Unset::Drop);
+
+        assert_eq!(speed(&app, entity), 4.0);
+        let record = app.world().get::<AppliedSets<u32>>(entity).unwrap();
+        assert!(record.is_empty());
+    }
+
+    #[test]
+    fn sourced_repeated_set_unwinds_last_in_first_out() {
+        let mut app = sourced_app(StatusEffectApplication::linear());
+        let entity = app.world_mut().spawn(TestSpeed::new(10.0)).id();
+        let set = TestSpeedEffect(ValueModifier::Set(4.0));
+
+        apply_sourced(&mut app, entity, set, 7);
+        apply_sourced(&mut app, entity, set, 7);
+        remove_sourced(&mut app, entity, set, 7, Unset::Revert);
+        assert_eq!(speed(&app, entity), 4.0);
+        remove_sourced(&mut app, entity, set, 7, Unset::Revert);
+        assert_eq!(speed(&app, entity), 10.0);
+    }
+
+    #[test]
+    fn sourced_set_reverts_linearly_under_power_scaling() {
+        let mut app = sourced_app(StatusEffectApplication::sqrt());
+        let entity = app.world_mut().spawn(TestSpeed::new(10.0)).id();
+        let set = TestSpeedEffect(ValueModifier::Set(4.0));
+
+        apply_sourced(&mut app, entity, set, 7);
+        assert_eq!(speed(&app, entity), 4.0);
+        remove_sourced(&mut app, entity, set, 7, Unset::Revert);
+        assert!((speed(&app, entity) - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sourced_non_set_effect_is_negated_and_records_nothing() {
+        let mut app = sourced_app(StatusEffectApplication::linear());
+        let entity = app.world_mut().spawn(TestSpeed::new(10.0)).id();
+        let add = TestSpeedEffect(ValueModifier::Val(5.0));
+
+        apply_sourced(&mut app, entity, add, 7);
+        assert_eq!(speed(&app, entity), 15.0);
+        app.world_mut().flush();
+        assert!(app.world().get::<AppliedSets<u32>>(entity).is_none());
+        remove_sourced(&mut app, entity, add, 7, Unset::Drop);
+        assert_eq!(speed(&app, entity), 10.0);
+    }
+
+    #[test]
+    fn sourced_mixed_effect_reverts_only_its_set_slot() {
+        let mut app = sourced_app(StatusEffectApplication::linear());
+        let entity = app
+            .world_mut()
+            .spawn(TestPair {
+                first: 10.0,
+                second: 20.0,
+            })
+            .id();
+        let effect = TestPairEffect {
+            first: ValueModifier::Val(5.0),
+            second: ValueModifier::Set(2.0),
+        };
+        let trigger_apply = ApplySourcedStatusEffect {
+            effect,
+            entity,
+            source: 1u32,
+        };
+        app.world_mut().trigger(trigger_apply);
+        app.world_mut().flush();
+        let pair = app.world().get::<TestPair>(entity).unwrap();
+        assert_eq!((pair.first, pair.second), (15.0, 2.0));
+
+        app.world_mut().trigger(RemoveSourcedStatusEffect {
+            effect,
+            entity,
+            source: 1u32,
+            unset: Unset::Revert,
+        });
+        app.world_mut().flush();
+        let pair = app.world().get::<TestPair>(entity).unwrap();
+        assert_eq!((pair.first, pair.second), (10.0, 20.0));
+    }
+
+    #[test]
+    fn sourced_set_auto_inserts_component_and_records() {
+        let mut app = sourced_app(StatusEffectApplication::linear());
+        let entity = app.world_mut().spawn_empty().id();
+        let set = TestSpeedEffect(ValueModifier::Set(4.0));
+
+        app.world_mut()
+            .commands()
+            .trigger(ApplySourcedStatusEffect {
+                effect: set,
+                entity,
+                source: 7u32,
+            });
+        app.update();
+        app.update();
+
+        assert_eq!(speed(&app, entity), 4.0);
+        remove_sourced(&mut app, entity, set, 7, Unset::Revert);
+        assert_eq!(speed(&app, entity), 0.0);
+    }
+
+    #[test]
+    fn sourced_applications_queued_together_all_record() {
+        let mut app = sourced_app(StatusEffectApplication::linear());
+        let entity = app.world_mut().spawn(TestSpeed::new(10.0)).id();
+        let set = TestSpeedEffect(ValueModifier::Set(4.0));
+        let add = TestSpeedEffect(ValueModifier::Val(1.0));
+
+        {
+            let mut commands = app.world_mut().commands();
+            for effect in [set, add, set] {
+                commands.trigger(ApplySourcedStatusEffect {
+                    effect,
+                    entity,
+                    source: 7u32,
+                });
+            }
+            commands.trigger(RemoveSourcedStatusEffect {
+                effect: set,
+                entity,
+                source: 7u32,
+                unset: Unset::Revert,
+            });
+        }
+        app.world_mut().flush();
+
+        // 10 -> 4 -> 5 -> 4, then the newest Set (from 5) is reverted
+        assert_eq!(speed(&app, entity), 5.0);
+        let record = app.world().get::<AppliedSets<u32>>(entity).unwrap();
+        assert_eq!(record.entries().len(), 1);
     }
 }
