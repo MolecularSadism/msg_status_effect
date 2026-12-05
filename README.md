@@ -18,7 +18,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-msg_status_effect = { git = "https://github.com/MolecularSadism/msg_status_effect", tag = "v0.6.0" }
+msg_status_effect = { git = "https://github.com/MolecularSadism/msg_status_effect", tag = "v0.8.0" }
 bevy = "0.19"
 ```
 
@@ -42,6 +42,14 @@ impl StatusEffectApplicator<Speed> for SpeedModifier {
     fn apply(&self, component: &mut Speed, power: f32) {
         component.0 = self.0.apply_scaled(component.0, power);
     }
+
+    fn map_modifiers(
+        &self,
+        component: &Speed,
+        mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self {
+        Self(f(self.0, component.0))
+    }
 }
 
 // Register in your plugin
@@ -64,7 +72,7 @@ fn apply_speed_boost(mut commands: Commands, query: Query<Entity, With<Speed>>) 
 
 ## Value Modifiers
 
-The `ValueModifier` enum supports two types of modifications:
+The `ValueModifier` enum supports three types of modifications:
 
 ```rust
 // Flat additive value
@@ -73,6 +81,50 @@ ValueModifier::Val(10.0)     // +10 to current value
 // Percentage modifier (in percentage points)
 ValueModifier::Percent(50.0)  // +50% = 1.5x multiplier
 ValueModifier::Percent(-10.0) // -10% = 0.9x multiplier
+
+// Absolute target, in the unit of Val; power scaling does not apply
+ValueModifier::Set(5.0)       // value becomes 5
+```
+
+## Set, Revert and Drop
+
+Every applicator implements `map_modifiers`, which rebuilds the effect with each modifier passed
+through `f(modifier, current)`, where `current` is the value in the component that modifier acts
+on. That is how a `Set` learns what it replaces.
+
+Apply an effect under a source key with `ApplySourcedStatusEffect`, and the change each `Set`
+makes (`target - current`) is recorded in the entity's `AppliedSets<K>`. Take one application
+back with `RemoveSourcedStatusEffect`: `Val`/`Percent` modifiers apply negated, and each `Set`
+either reverts (`Unset::Revert`: subtract the recorded change, so changes made in between survive)
+or drops (`Unset::Drop`: forget the record, keep the value). Repeated applications of one source
+unwind last-in, first-out. `AppliedSets<K>` is `Serialize`/`Deserialize` for save files.
+
+```rust
+use bevy::prelude::*;
+use msg_status_effect::prelude::*;
+
+fn plugin(app: &mut App) {
+    app.add_plugins(StatusEffectPlugin::<Speed, SpeedModifier>::default());
+    // `u32` here is the source key; any `Clone + PartialEq + Reflect` type works
+    app.add_plugins(SourcedStatusEffectPlugin::<Speed, SpeedModifier, u32>::default());
+}
+
+fn equip(mut commands: Commands, entity: Entity) {
+    commands.trigger(ApplySourcedStatusEffect {
+        effect: SpeedModifier(ValueModifier::Set(4.0)),
+        entity,
+        source: 7u32,
+    });
+}
+
+fn unequip(mut commands: Commands, entity: Entity) {
+    commands.trigger(RemoveSourcedStatusEffect {
+        effect: SpeedModifier(ValueModifier::Set(4.0)),
+        entity,
+        source: 7u32,
+        unset: Unset::Revert,
+    });
+}
 ```
 
 ## Power Scaling
@@ -263,6 +315,7 @@ use std::time::Duration;
 struct Rooted(StatusHold);
 
 impl TimerStatusEffect for Rooted {
+    fn timer(&self) -> Option<&Timer> { self.0.timer.as_ref() }
     fn timer_mut(&mut self) -> Option<&mut Timer> { self.0.timer.as_mut() }
     fn set_duration(&mut self, duration: Duration) { self.0.set_duration(duration); }
 }
@@ -305,12 +358,28 @@ impl StatusEffectApplicator<Health> for HealthModifier {
         component.max = self.0.apply_scaled(component.max, power);
         component.current = component.max * ratio;
     }
+
+    fn map_modifiers(
+        &self,
+        component: &Health,
+        mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self {
+        Self(f(self.0, component.max))
+    }
 }
 
 impl StatusEffectApplicator<Speed> for SpeedModifier {
     fn modifier(&self) -> ValueModifier { self.0 }
     fn apply(&self, component: &mut Speed, power: f32) {
         component.0 = self.0.apply_scaled(component.0, power);
+    }
+
+    fn map_modifiers(
+        &self,
+        component: &Speed,
+        mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self {
+        Self(f(self.0, component.0))
     }
 }
 
@@ -351,10 +420,12 @@ impl ValueModifier {
     fn apply_scaled(&self, current: f32, power: f32) -> f32; // Apply with scaling
     fn flat_value(&self) -> f32;        // Get flat value (or 0)
     fn percent_value(&self) -> f32;     // Get percent value (or 0)
+    fn set(value: f32) -> Self;         // Create set modifier
     fn is_flat(&self) -> bool;
     fn is_percent(&self) -> bool;
-    fn scaled_by(&self, factor: f32) -> Self;      // Scale Val and Percent
-    fn scaled_flat(&self, factor: f32) -> Self;    // Scale Val only; Percent unchanged
+    fn is_set(&self) -> bool;
+    fn scaled_by(&self, factor: f32) -> Self;      // Scale Val and Percent; Set unchanged
+    fn scaled_flat(&self, factor: f32) -> Self;    // Scale Val and Set; Percent unchanged
     fn delta(&self, base: f32, power: f32) -> f32; // Signed additive change
     fn apply_additive(&self, current: f32, power: f32) -> f32; // current + delta, floored at 0
 }
@@ -366,6 +437,11 @@ impl ValueModifier {
 pub trait StatusEffectApplicator<C: MutableComponent>: Event + Clone {
     fn modifier(&self) -> ValueModifier;
     fn apply(&self, component: &mut C, power: f32);
+    fn map_modifiers(
+        &self,
+        component: &C,
+        f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self;
 }
 ```
 
@@ -382,7 +458,7 @@ impl<C, E> StatusEffectPlugin<C, E> {
 
 | `msg_status_effect` | Bevy |
 |---------------------|------|
-| 0.6-0.7             | 0.19 |
+| 0.6-0.8             | 0.19 |
 | 0.5                 | 0.18 |
 | 0.4                 | 0.18 |
 | 0.3                 | 0.18 |
@@ -390,6 +466,15 @@ impl<C, E> StatusEffectPlugin<C, E> {
 | 0.1                 | 0.16 |
 
 ## Migration Guide
+
+### 0.7 → 0.8
+
+- `ValueModifier` gains `Set(f32)`: exhaustive matches need an arm for it.
+- `StatusEffectApplicator` requires `map_modifiers`: return the effect with each modifier
+  replaced by `f(modifier, current)`, `current` being the value that modifier acts on.
+- `TimerStatusEffect` requires `timer(&self) -> Option<&Timer>`.
+- New: `ApplySourcedStatusEffect`, `RemoveSourcedStatusEffect`, `Unset`, `AppliedSets`,
+  `SourcedStatusEffectPlugin` (see [Set, Revert and Drop](#set-revert-and-drop)).
 
 ### 0.4 → 0.5 (additive)
 

@@ -67,6 +67,14 @@ impl StatusEffectApplicator<Speed> for SpeedModifier {
     fn apply(&self, component: &mut Speed, power: f32) {
         component.value = self.0.apply_scaled(component.value, power);
     }
+
+    fn map_modifiers(
+        &self,
+        component: &Speed,
+        mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self {
+        Self(f(self.0, component.value))
+    }
 }
 
 /// Effect that modifies the Health component.
@@ -92,6 +100,14 @@ impl StatusEffectApplicator<Health> for MaxHealthModifier {
 
         // Preserve the health ratio
         component.current = component.max * ratio;
+    }
+
+    fn map_modifiers(
+        &self,
+        component: &Health,
+        mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self {
+        Self(f(self.0, component.max))
     }
 }
 
