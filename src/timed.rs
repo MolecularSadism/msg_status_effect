@@ -367,6 +367,9 @@ where
 /// [`timer_mut`]: Self::timer_mut
 /// [`set_duration`]: Self::set_duration
 pub trait TimerStatusEffect: MutableComponent {
+    /// Returns the runtime timer (if present).
+    fn timer(&self) -> Option<&Timer>;
+
     /// Returns a mutable reference to the runtime timer (if present).
     fn timer_mut(&mut self) -> Option<&mut Timer>;
 
@@ -396,6 +399,10 @@ pub trait TimerStatusEffect: MutableComponent {
 /// struct Rooted(StatusHold);
 ///
 /// impl TimerStatusEffect for Rooted {
+///     fn timer(&self) -> Option<&Timer> {
+///         self.0.timer.as_ref()
+///     }
+///
 ///     fn timer_mut(&mut self) -> Option<&mut Timer> {
 ///         self.0.timer.as_mut()
 ///     }
@@ -471,6 +478,18 @@ impl<C: TimerStatusEffect> StatusEffectApplicator<C> for DurationModifier<C> {
             .max(0.0)
             .round();
         component.set_duration(Duration::from_millis(new_ms as u64));
+    }
+
+    /// The modifier acts on the remaining time in milliseconds.
+    fn map_modifiers(
+        &self,
+        component: &C,
+        mut f: impl FnMut(ValueModifier, f32) -> ValueModifier,
+    ) -> Self {
+        let remaining_ms = component
+            .timer()
+            .map_or(0.0, |timer| timer.remaining().as_millis() as f32);
+        Self::new(f(self.modifier, remaining_ms))
     }
 }
 
@@ -576,6 +595,10 @@ mod tests {
     }
 
     impl TimerStatusEffect for Held {
+        fn timer(&self) -> Option<&Timer> {
+            self.0.timer.as_ref()
+        }
+
         fn timer_mut(&mut self) -> Option<&mut Timer> {
             self.0.timer.as_mut()
         }
